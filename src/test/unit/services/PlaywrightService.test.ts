@@ -538,4 +538,55 @@ describe('PlaywrightService', () => {
     expect(result.html).toContain('language-mermaid');
     expect(result.html).toContain('graph TD');
   });
+
+  it('resolves parsed local images without changing code samples or rendering arbitrary HTML', async () => {
+    const service = new PlaywrightService({ appendLine: jest.fn() } as any);
+    const sourceDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wechatpost-markdown-'));
+    const raster = fs.readFileSync(path.resolve(__dirname, '../../../../media/icon.png'));
+    const svg = '<svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10"/></svg>';
+    fs.writeFileSync(path.join(sourceDir, '中文 空格.png'), raster);
+    fs.writeFileSync(path.join(sourceDir, 'with(1).png'), raster);
+    fs.writeFileSync(path.join(sourceDir, 'local.svg'), svg);
+    const renderSvg = jest.spyOn(service as any, 'renderSvgMarkupToPngDataUrl')
+      .mockResolvedValue(`data:image/png;base64,${raster.toString('base64')}`);
+    const markdown = [
+      '![encoded](./中文%20空格.png "Caption")',
+      '![angle](<./中文 空格.png>)',
+      '![reference][local]',
+      '[local]: ./with(1).png',
+      '<img alt=\'a &quot;quote&quot; >\' src=\'./with(1).png\'>',
+      '![svg](./local.svg)',
+      '`![sample](./with(1).png)`',
+      '```md\n![sample](./with(1).png)\n<img src="./with(1).png">\n```',
+      '<script>alert(1)</script>',
+      '![remote](https://example.com/image.png)',
+      '![missing](./missing.png)',
+    ].join('\n\n');
+    let taskPaths: string[] = [];
+
+    try {
+      const { html, tasks } = await (service as any).renderMarkdownToWechatHtmlWithUploadPlan(
+        markdown, contentStyle, sourceDir
+      );
+      taskPaths = tasks.map((task: { filePath: string }) => task.filePath);
+      expect(tasks).toHaveLength(5);
+      expect(html).not.toContain('&lt;p&gt;MP_LOCAL_IMAGE_UPLOAD_TOKEN');
+      expect(html).toContain('![sample](./with(1).png)');
+      expect(html).toContain('&lt;img src=&quot;./with(1).png&quot;&gt;');
+      expect(html).toContain('&lt;script&gt;');
+      expect(html).toContain('src="https://example.com/image.png"');
+      expect(html).toContain('src="./missing.png"');
+      expect(taskPaths.map(file => fs.readFileSync(file))).toEqual(Array(5).fill(raster));
+
+      const preview = await service.renderMarkdownPreview(markdown, contentStyle, path.join(sourceDir, 'article.md'));
+      expect(preview.match(/<img\b[^>]*src="data:image\/png;base64,/g)).toHaveLength(5);
+      expect(preview).toContain('alt="a &quot;quote&quot; &gt;"');
+      expect(preview).toContain('title="Caption"');
+      expect(renderSvg).toHaveBeenCalledTimes(2);
+      expect(renderSvg).toHaveBeenCalledWith(svg);
+    } finally {
+      for (const file of taskPaths) fs.rmSync(file, { force: true });
+      fs.rmSync(sourceDir, { recursive: true, force: true });
+    }
+  });
 });

@@ -23,6 +23,7 @@ const MERMAID_UPLOAD_WAIT_MS = 30000;
 const MERMAID_UPLOAD_INPUT_SETTLE_MS = 80;
 const MERMAID_IMAGE_LOAD_TIMEOUT_MS = 10000;
 const DEFERRED_IMAGE_UPLOAD_STEP_TIMEOUT_MS = 5000;
+const OPTIONAL_DIGEST_TIMEOUT_MS = 5000;
 const MERMAID_STANDALONE_BROWSER_ARGS = ['--disable-dev-shm-usage', '--disable-gpu'];
 const MERMAID_RENDER_EVAL_TIMEOUT_MS = 45000;
 // WeChat article inline images uploaded through the editor/uploadimg path must
@@ -51,6 +52,32 @@ export class PlaywrightService {
       breaks: true,
       linkify: true,
     });
+    // Recognize <img> without enabling raw HTML for the rest of the document.
+    this.markdownParser.inline.ruler.before('html_inline', 'wechat_html_image', (state, silent) => {
+      if (!state.env.resolveLocalImages || state.src.charCodeAt(state.pos) !== 60) {
+        return false;
+      }
+      const match = /^<img\s+((?:[^"'<>]|"[^"]*"|'[^']*')*)>/i.exec(state.src.slice(state.pos, state.posMax));
+      if (!match) {
+        return false;
+      }
+      if (!silent) {
+        const token = state.push('wechat_html_image', '', 0);
+        token.content = match[0];
+        const attributes = /([^\s"'<>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>\x60]+)))?/g;
+        for (const [, attribute, doubleQuoted, singleQuoted, unquoted] of match[1].matchAll(attributes)) {
+          const name = attribute.toLowerCase();
+          if (['src', 'alt', 'title'].includes(name) && token.attrGet(name) === null) {
+            const value = doubleQuoted ?? singleQuoted ?? unquoted ?? '';
+            token.attrPush([name, this.markdownParser.utils.unescapeAll(value)]);
+          }
+        }
+      }
+      state.pos += match[0].length;
+      return true;
+    });
+    this.markdownParser.renderer.rules.wechat_html_image = (tokens, index) =>
+      this.markdownParser.utils.escapeHtml(tokens[index].content);
     // Set up user data directory for persistent login state
     const homeDir = os.homedir();
     this.userDataDir = path.join(homeDir, '.wechatpost', 'playwright-user-data');
@@ -776,171 +803,123 @@ export class PlaywrightService {
     return ((fenceMatches?.length ?? 0) % 2) === 1;
   }
 
-  /**
-   * Preprocess raw markdown to resolve local file references before markdown-it rendering.
-   *
-   * Handles two patterns (on raw markdown text):
-   *   - Markdown image syntax: ![alt](path)
-   *   - HTML <img src="path"> tags
-   *
-   * For SVG files → inlines the SVG markup wrapped in `<figure>`, so the existing
-   * `extractInlineSvgBlocks` renders it to PNG and uploads to WeChat CDN.
-   *
-   * For raster images (PNG/JPG/GIF/WebP):
-   *   - uploadMode=true (upload path): copies to temp file and queues a deferred
-   *     upload task (same mechanism as Mermaid/SVG rendered PNGs).
-   *   - uploadMode=false (preview path): inlines a data: URL directly.
-   *
-   * Remote URLs (https://, data:) are left untouched.
-   */
-  private preprocessLocalFileRefs(
+  /** Render parsed Markdown images as preview images or editor upload markers. */
+  private async renderMarkdownWithLocalImages(
     markdown: string,
     sourceDir: string | undefined,
-    uploadMode: boolean
-  ): { markdown: string; tasks: DeferredImageUploadTask[] } {
-    const tasks: DeferredImageUploadTask[] = [];
+    tasks?: DeferredImageUploadTask[]
+  ): Promise<string> {
+    const parser = this.markdownParser;
+    const env = { resolveLocalImages: Boolean(sourceDir) };
+    const tokens = parser.parse(markdown, env);
 
-    if (!sourceDir) {
-      this.log(`[DEBUG] preprocessLocalFileRefs: sourceDir is undefined, skipping`);
-      return { markdown, tasks };
+    if (sourceDir) {
+      for (const block of tokens) {
+        for (const token of block.children ?? []) {
+          const isHtmlImage = token.type === 'wechat_html_image';
+          if (!isHtmlImage && token.type !== 'image') {
+            continue;
+          }
+
+          const source = token.attrGet('src') ?? '';
+          const image = await this.readLocalImage(sourceDir, source);
+          if (!image) {
+            continue;
+          }
+
+          const alt = isHtmlImage
+            ? token.attrGet('alt') ?? ''
+            : parser.renderer.renderInlineAsText(token.children ?? [], parser.options, env);
+          const title = token.attrGet('title');
+          const escapedTitle = title === null ? '' : ` title="${parser.utils.escapeHtml(title)}"`;
+          const imageHtml = `<img src="${image.dataUrl}" alt="${parser.utils.escapeHtml(alt)}"${escapedTitle} style="max-width:100%;height:auto;" />`;
+
+          if (tasks) {
+            try {
+              const tempFilePath = path.join(
+                os.tmpdir(),
+                `wechatpost-local-image-${Date.now()}-${Math.random().toString(36).slice(2, 8)}${image.extension}`
+              );
+              fs.writeFileSync(tempFilePath, image.buffer, { flag: 'wx' });
+              const uploadToken = `MP_LOCAL_IMAGE_UPLOAD_TOKEN_${tasks.length}_${Math.random().toString(36).slice(2)}`;
+              tasks.push({
+                token: uploadToken,
+                filePath: tempFilePath,
+                fallbackText: imageHtml,
+                label: `Local Image ${tasks.length + 1} (${image.name})`,
+                dataUrl: image.dataUrl,
+              });
+              token.type = 'text';
+              token.content = uploadToken;
+            } catch (error) {
+              this.log(`Could not prepare local image for upload: ${source} (${error})`, 'warn');
+            }
+          } else {
+            // Only generated markup enters the raw HTML renderer.
+            token.type = 'html_inline';
+            token.content = imageHtml;
+          }
+        }
+      }
     }
 
-    this.log(`[DEBUG] preprocessLocalFileRefs: scanning markdown for local file refs (sourceDir=${sourceDir}, uploadMode=${uploadMode})`);
-
-    // 1. Process Markdown image syntax: ![alt](path)
-    let mdRefCount = 0;
-    const replaceMdImage = (match: string, alt: string, relPath: string): string => {
-      mdRefCount += 1;
-      const replacement = this.handleSingleImageRef(relPath, alt, sourceDir, uploadMode, tasks);
-      if (replacement) {
-        this.log(`[DEBUG] preprocessLocalFileRefs: resolved Markdown image ref #${mdRefCount}: ${relPath} → ${replacement.slice(0, 80)}...`);
-      } else {
-        this.log(`[DEBUG] preprocessLocalFileRefs: SKIPPED Markdown image ref #${mdRefCount}: ${relPath} (file not found or unsupported)`);
-      }
-      return replacement ?? match;
-    };
-    let result = markdown.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, replaceMdImage);
-    this.log(`[DEBUG] preprocessLocalFileRefs: found ${mdRefCount} Markdown image reference(s)`);
-
-    // 2. Process HTML <img> tags (those not already handled by markdown syntax above)
-    let htmlRefCount = 0;
-    const replaceHtmlImg = (match: string, attrs: string): string => {
-      const srcMatch = attrs.match(/src\s*=\s*"([^"]+)"/i);
-      if (!srcMatch) {
-        return match;
-      }
-      const relPath = srcMatch[1];
-      // Skip data: and https: URLs
-      if (/^(https?:|data:)/i.test(relPath)) {
-        return match;
-      }
-      htmlRefCount += 1;
-      const altMatch = attrs.match(/alt\s*=\s*"([^"]*)"/i);
-      const alt = altMatch ? altMatch[1] : '';
-      const replacement = this.handleSingleImageRef(relPath, alt, sourceDir, uploadMode, tasks);
-      if (replacement) {
-        this.log(`[DEBUG] preprocessLocalFileRefs: resolved HTML img ref #${htmlRefCount}: ${relPath}`);
-      } else {
-        this.log(`[DEBUG] preprocessLocalFileRefs: SKIPPED HTML img ref #${htmlRefCount}: ${relPath}`);
-      }
-      return replacement ?? match;
-    };
-    result = result.replace(/<img\s+([^>]*?)\/?>/gi, replaceHtmlImg);
-
-    return { markdown: result, tasks };
+    return parser.renderer.render(tokens, parser.options, env);
   }
 
-  /**
-   * Resolve a single local image reference: resolve path, read file, and return
-   * replacement markup (or null to leave the original untouched).
-   *
-   * SVG files are inlined; raster files are either queued for deferred upload
-   * (uploadMode=true) or inlined as data URLs (uploadMode=false).
-   */
-  private handleSingleImageRef(
-    relPath: string,
-    alt: string,
-    sourceDir: string,
-    uploadMode: boolean,
-    tasks: DeferredImageUploadTask[]
-  ): string | null {
-    // Skip remote URLs and data URIs
-    if (/^(https?:|data:)/i.test(relPath)) {
+  private async readLocalImage(sourceDir: string, source: string): Promise<{
+    buffer: Buffer;
+    dataUrl: string;
+    extension: string;
+    name: string;
+  } | null> {
+    if (!source || source.startsWith('//') || (!path.isAbsolute(source) && /^[a-z][a-z\d+.-]*:/i.test(source))) {
       return null;
     }
 
-    // Resolve relative path against the markdown file's directory
-    const absolutePath = path.resolve(sourceDir, relPath);
-    const ext = path.extname(absolutePath).toLowerCase();
-
-    // Check file exists
-    if (!fs.existsSync(absolutePath)) {
-      this.log(`[DEBUG] handleSingleImageRef: file not found: ${absolutePath}`);
-      return null;
-    }
-
-    this.log(`[DEBUG] handleSingleImageRef: resolved ${relPath} → ${absolutePath} (ext=${ext})`);
-
-    // ── SVG: inline the raw content so extractInlineSvgBlocks can pick it up ──
-    //
-    // IMPORTANT: Do NOT wrap in <figure> here — the user's original markdown may
-    // already have a <figure> wrapper. Adding another one creates nested <figure>
-    // elements which break extractInlineSvgBlocks's regex matching.
-    // extractInlineSvgBlocks handles both <figure><svg>…</svg></figure> and bare
-    // <svg>…</svg> patterns, so inlining the raw SVG is safe either way.
-    if (ext === '.svg') {
-      try {
-        return fs.readFileSync(absolutePath, 'utf-8');
-      } catch {
+    try {
+      const absolutePath = path.resolve(sourceDir, decodeURIComponent(source));
+      const extension = path.extname(absolutePath).toLowerCase();
+      const rasterExtensions = ['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp'];
+      if (extension !== '.svg' && !rasterExtensions.includes(extension)) {
         return null;
       }
-    }
 
-    // ── Raster images: upload or inline as data URL ──
-    const rasterExts = ['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp'];
-    if (rasterExts.includes(ext)) {
-      try {
-        const buffer = fs.readFileSync(absolutePath);
-
+      const stat = fs.statSync(absolutePath);
+      if (!stat.isFile()) {
+        return null;
+      }
+      const name = path.basename(absolutePath);
+      if (extension === '.svg') {
+        const dataUrl = await this.renderSvgMarkupToPngDataUrl(fs.readFileSync(absolutePath, 'utf8'));
+        const pngPrefix = 'data:image/png;base64,';
+        if (!dataUrl?.startsWith(pngPrefix)) {
+          return null;
+        }
+        const buffer = Buffer.from(dataUrl.slice(pngPrefix.length), 'base64');
         if (buffer.length > WECHAT_ARTICLE_IMAGE_MAX_BYTES) {
-          return null; // too large, leave as-is (will show broken in editor)
+          this.log(`Rendered local SVG exceeds the WeChat image limit: ${absolutePath}`, 'warn');
+          return null;
         }
+        return { buffer, dataUrl, extension: '.png', name };
+      }
 
-        const mimeType = ext === '.jpg' ? 'image/jpeg' : `image/${ext.slice(1)}`;
-        const dataUrl = `data:${mimeType};base64,${buffer.toString('base64')}`;
-
-        if (uploadMode) {
-          // Write to temp file and queue for deferred upload via WeChat editor
-          const safeExt = ext === '.jpeg' ? '.jpg' : ext;
-          const tempFileName = [
-            'wechatpost-local-image',
-            `${Date.now()}`,
-            `${tasks.length}`,
-            `${Math.random().toString(36).slice(2, 8)}${safeExt}`,
-          ].join('-');
-          const tempFilePath = path.join(os.tmpdir(), tempFileName);
-          fs.writeFileSync(tempFilePath, buffer);
-
-          const uploadToken = `MP_LOCAL_IMAGE_UPLOAD_TOKEN_${tasks.length}_${Date.now()}`;
-
-          tasks.push({
-            token: uploadToken,
-            filePath: tempFilePath,
-            fallbackText: `<img src="${dataUrl}" alt="${alt}" style="max-width:100%;height:auto;" />`,
-            label: `Local Image ${tasks.length + 1} (${path.basename(absolutePath)})`,
-            dataUrl,
-          });
-
-          return `<p>${uploadToken}</p>`;
-        }
-        // Preview mode: inline data URL directly
-        return `<img src="${dataUrl}" alt="${alt}" style="max-width:100%;height:auto;" />`;
-      } catch {
+      if (stat.size > WECHAT_ARTICLE_IMAGE_MAX_BYTES) {
+        this.log(`Local image exceeds the WeChat image limit: ${absolutePath} (${stat.size} bytes)`, 'warn');
         return null;
       }
+      const buffer = fs.readFileSync(absolutePath);
+      const isJpeg = extension === '.jpg' || extension === '.jpeg';
+      const mimeType = isJpeg ? 'image/jpeg' : `image/${extension.slice(1)}`;
+      return {
+        buffer,
+        dataUrl: `data:${mimeType};base64,${buffer.toString('base64')}`,
+        extension: isJpeg ? '.jpg' : extension,
+        name,
+      };
+    } catch (error) {
+      this.log(`Could not read local image: ${source} (${error})`, 'warn');
+      return null;
     }
-
-    return null; // unsupported file type
   }
 
   private async renderSvgMarkupToPngDataUrl(svgMarkup: string): Promise<string | null> {
@@ -1530,18 +1509,15 @@ export class PlaywrightService {
   }
 
   private async renderMarkdownToWechatHtml(markdown: string, style: ContentStyleSettings, sourceDir?: string): Promise<string> {
-    // Resolve local file references (SVG → inline for further processing; raster → data URL)
-    const { markdown: resolvedMarkdown } = this.preprocessLocalFileRefs(markdown, sourceDir, false);
-
     const mermaidBlocks: string[] = [];
-    const markdownWithPlaceholders = resolvedMarkdown.replace(/```mermaid\s*([\s\S]*?)```/g, (_match, mermaidCode: string) => {
+    const markdownWithPlaceholders = markdown.replace(/```mermaid\s*([\s\S]*?)```/g, (_match, mermaidCode: string) => {
       const token = `MP_MERMAID_PLACEHOLDER_${mermaidBlocks.length}`;
       mermaidBlocks.push(mermaidCode.trim());
       return token;
     });
     const svgExtraction = this.extractInlineSvgBlocks(markdownWithPlaceholders);
 
-    let html = this.markdownParser.render(svgExtraction.markdown);
+    let html = await this.renderMarkdownWithLocalImages(svgExtraction.markdown, sourceDir);
 
     // 处理 LaTeX 公式
     html = this.processLatex(html);
@@ -1608,23 +1584,16 @@ export class PlaywrightService {
     style: ContentStyleSettings,
     sourceDir?: string
   ): Promise<{ html: string; tasks: DeferredImageUploadTask[] }> {
-    // Resolve local file references (SVG → inline; raster → upload queue)
-    // Must run BEFORE mermaid/SVG extraction so inlined SVGs get picked up.
-    const localRefs = this.preprocessLocalFileRefs(markdown, sourceDir, true);
-    if (localRefs.tasks.length > 0) {
-      this.log(`[DEBUG] Preprocessed ${localRefs.tasks.length} local file reference(s) for deferred upload`);
-    }
-
     const mermaidBlocks: string[] = [];
-    const markdownWithPlaceholders = localRefs.markdown.replace(/```mermaid\s*([\s\S]*?)```/g, (_match, mermaidCode: string) => {
+    const markdownWithPlaceholders = markdown.replace(/```mermaid\s*([\s\S]*?)```/g, (_match, mermaidCode: string) => {
       const token = `MP_MERMAID_PLACEHOLDER_${mermaidBlocks.length}`;
       mermaidBlocks.push(mermaidCode.trim());
       return token;
     });
     const svgExtraction = this.extractInlineSvgBlocks(markdownWithPlaceholders);
 
-    let html = this.markdownParser.render(svgExtraction.markdown);
-    const tasks: DeferredImageUploadTask[] = [...localRefs.tasks];
+    const tasks: DeferredImageUploadTask[] = [];
+    let html = await this.renderMarkdownWithLocalImages(svgExtraction.markdown, sourceDir, tasks);
 
     for (let i = 0; i < mermaidBlocks.length; i += 1) {
       const token = `MP_MERMAID_PLACEHOLDER_${i}`;
@@ -1845,7 +1814,7 @@ export class PlaywrightService {
 
         if (!replacement.trim()) {
           touchedParagraphs.forEach((paragraph) => {
-            if ((paragraph.innerText || '').trim() === '') {
+            if ((paragraph.innerText || '').trim() === '' && !paragraph.querySelector('img')) {
               paragraph.remove();
             }
           });
@@ -1896,11 +1865,6 @@ export class PlaywrightService {
         range.setStart(targetNode, targetOffset);
         range.setEnd(targetNode, targetOffset + searchToken.length);
 
-        const paragraph = targetNode.parentElement?.closest('p');
-        const wrapper = document.createElement('p');
-        wrapper.style.margin = '0 0 18px';
-        wrapper.style.textAlign = 'center';
-
         const image = document.createElement('img');
         image.src = dataUrl;
         image.alt = `${label} image`;
@@ -1909,14 +1873,8 @@ export class PlaywrightService {
         image.style.display = 'block';
         image.style.margin = '18px auto';
         image.style.borderRadius = '10px';
-        wrapper.appendChild(image);
-
         range.deleteContents();
-        range.insertNode(wrapper);
-
-        if (paragraph && (paragraph.innerText || '').trim() === '') {
-          paragraph.remove();
-        }
+        range.insertNode(image);
 
         editor.dispatchEvent(new Event('input', { bubbles: true }));
         return true;
@@ -2202,6 +2160,28 @@ export class PlaywrightService {
     await target.waitFor({ state: 'visible', timeout: timeoutMs });
     await target.click();
     await this.maybeWaitForNavigation(page);
+  }
+
+  private async fillOptionalDigest(page: Page, digest: string): Promise<void> {
+    const timeout = OPTIONAL_DIGEST_TIMEOUT_MS;
+    try {
+      const digestHint = /摘要|默认抓取正文/;
+      const field = page.getByPlaceholder(digestHint)
+        .or(page.getByRole('textbox', { name: digestHint }))
+        .filter({ visible: true })
+        .first();
+
+      if (!(await field.isVisible())) {
+        const settings = page.locator('#bot_bar_left_container')
+          .getByText('文章设置', { exact: true }).first();
+        await settings.click({ timeout });
+      }
+
+      await field.fill(digest, { timeout });
+      this.log('[DEBUG] Filled article digest');
+    } catch (error) {
+      this.log(`[DEBUG] Optional digest unavailable; WeChat will use its default: ${error}`, 'warn');
+    }
   }
 
   private async clickNewDraftCreationEntry(page: Page): Promise<void> {
@@ -3018,24 +2998,9 @@ export class PlaywrightService {
       await this.fillBodyWithFormattedMarkdown(bodyContent, contentStyle, sourceDir);
       this.log(`[DEBUG] Formatted content filled, body markdown length: ${bodyContent.length}`);
 
-      // Step 10: Click article settings (following test.py logic)
-      this.log('[DEBUG] Step 10: Clicking "文章设置"');
-      await this.clickAndStabilize(
-        this.authenticatedPage.locator('#bot_bar_left_container').getByText('文章设置'),
-        this.authenticatedPage
-      );
-
-      // Step 10: Fill digest if provided (following test.py logic)
       if (digest) {
-        this.log('[DEBUG] Step 10: Filling digest');
         const normalizedDigest = this.toWechatPlainText(bodyContent).slice(0, digest.length);
-        const digestSelector = this.authenticatedPage.getByRole('textbox', {
-          name: '选填，不填写则默认抓取正文开头部分文字，摘要会在转发卡片和公众号会话展示。'
-        });
-        await digestSelector.waitFor({ timeout: 60000 });
-        await digestSelector.click();
-        await digestSelector.fill(normalizedDigest);
-        this.log(`[DEBUG] Digest filled: "${normalizedDigest}"`);
+        await this.fillOptionalDigest(editorPage, normalizedDigest);
       }
 
       // Step 11: Set cover image (following test.py logic - click twice)
