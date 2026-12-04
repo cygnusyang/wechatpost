@@ -1,5 +1,17 @@
 # Change Log
 
+## 1.3.9 (2026-12-04)
+
+- Fix local image resolution for Markdown links with URL-encoded paths and standard Markdown image syntax.
+- Render local raster images in the preview and preserve image examples inside code blocks.
+- Continue creating the article when WeChat's optional summary field is unavailable.
+
+### 中文
+
+- 修复包含 URL 编码的本地图片路径及多种 Markdown 图片写法无法上传的问题。
+- 修复本地位图预览和代码块中的图片示例被误处理的问题。
+- 微信摘要字段不可用时，继续创建文章。
+
 ## 1.3.8 (2026-07-27)
 
 - ✨ **Feature**: Automatically resolve local file references in Markdown (`![alt](path)` and `<img src="path">`). SVG files are inlined and rendered as PNG via the existing SVG pipeline; raster images (PNG/JPG/GIF/WebP) are uploaded to WeChat CDN via deferred upload.
